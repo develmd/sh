@@ -2,9 +2,13 @@
 set -euo pipefail
 
 BRANCH="${1:-main}"
-RAW_URL="https://githubusercontent.com{BRANCH}/regos.PNG"
+HOST="github.com"
+REPO="develmd/sh"
+FILE="regos.PNG"
+RAW_URL="https://${HOST}/${REPO}/raw/${BRANCH}/${FILE}"
+
 TARGET_DIR="${HOME}/.local/share/backgrounds"
-TARGET_FILE="${TARGET_DIR}/regos.PNG"
+TARGET_FILE="${TARGET_DIR}/${FILE}"
 
 mkdir -p "$TARGET_DIR"
 TMP_FILE="$(mktemp "${TARGET_DIR}/.regos.XXXXXX.PNG")"
