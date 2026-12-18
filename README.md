@@ -1,5 +1,4 @@
-# sh
-
+# WPR-SH_REDOS
 Скрипт `wallpaper.sh` скачивает изображение `regos.PNG` из этого репозитория и устанавливает его в качестве обоев рабочего стола в РЕД ОС без `root` и `sudo` (поддерживаются MATE, Cinnamon и KDE Plasma).
 
 ## Файлы
@@ -10,7 +9,7 @@
 ## Запуск
 
 ```bash
-curl -fsSL "https://githubusercontent.com" -o wallpaper.sh
+curl -fsSL "https://github.com/develmd/sh/raw/main/wallpaper.sh" -o wallpaper.sh
 chmod +x wallpaper.sh
 ./wallpaper.sh
 ```
