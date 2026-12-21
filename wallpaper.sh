@@ -17,10 +17,6 @@ if [[ "$INSECURE_FLAG" == "-k" || "${INSECURE_CURL:-0}" == "1" ]]; then
   CURL_OPTS=(-kfsSL --compressed --connect-timeout 5)
 fi
 
-mkdir -p "$TARGET_DIR"
-CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/regos.cache.XXXXXX")"
-trap 'rm -rf "$CACHE_DIR"' EXIT
-
 fetch_wallpaper_list() {
   local api_url
   api_url="https://${API_SUB}.${HOST}/repos/${REPO}/contents/${IMG_DIR}?ref=${BRANCH}"
@@ -46,52 +42,22 @@ for item in data:
   fi
 }
 
-get_wallpaper() {
-  local file_name="$1"
-  local cached="${CACHE_DIR}/${file_name}"
-  if [[ -s "$cached" ]]; then
-    return 0
-  fi
-
-  local raw_url
-  raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${file_name}"
+preview_from_stream() {
+  local raw_url="$1"
   echo "Получаю обои..."
-  if ! curl "${CURL_OPTS[@]}" "$raw_url" -o "$cached"; then
-    rm -f "$cached"
-    echo "Ошибка загрузки." >&2
-    return 1
-  fi
-
-  if command -v file >/dev/null 2>&1; then
-    local mime_type
-    mime_type="$(file -b --mime-type "$cached")"
-    if [[ "$mime_type" != image/* ]]; then
-      rm -f "$cached"
-      echo "Файл не является изображением (${mime_type})." >&2
-      return 1
-    fi
-  fi
-  return 0
-}
-
-render_terminal_preview() {
-  local img_path="$1"
 
   if command -v chafa >/dev/null 2>&1; then
-    chafa --size=60x20 "$img_path"
-    return 0
+    curl "${CURL_OPTS[@]}" "$raw_url" | chafa --size=60x20 -
   elif command -v viu >/dev/null 2>&1; then
-    viu -w 60 -h 20 "$img_path"
-    return 0
+    curl "${CURL_OPTS[@]}" "$raw_url" | viu -w 60 -h 20 -
   elif command -v catimg >/dev/null 2>&1; then
-    catimg -w 60 "$img_path"
-    return 0
+    curl "${CURL_OPTS[@]}" "$raw_url" | catimg -w 60 -
   elif command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" 2>/dev/null; then
-    python3 - "$img_path" <<'PY'
-import sys
+    curl "${CURL_OPTS[@]}" "$raw_url" | python3 -c '
+import io, sys
 from PIL import Image
 
-img = Image.open(sys.argv[1]).convert("RGB")
+img = Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("RGB")
 w = 60
 h = max(2, int(img.height * w / img.width))
 if h % 2:
@@ -106,10 +72,10 @@ for y in range(0, h, 2):
         r2, g2, b2 = px[x, y + 1]
         row.append(f"\x1b[38;2;{r1};{g1};{b1};48;2;{r2};{g2};{b2}m▀")
     print("".join(row) + "\x1b[0m")
-PY
-    return 0
+'
   elif command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    ffmpeg -loglevel error -i "$img_path" -vf "scale=60:32:flags=fast_bilinear" -f rawvideo -pix_fmt rgb24 - \
+    curl "${CURL_OPTS[@]}" "$raw_url" \
+      | ffmpeg -loglevel error -i pipe:0 -vf "scale=60:32:flags=fast_bilinear" -f rawvideo -pix_fmt rgb24 - \
       | python3 -c '
 import sys
 w, h = 60, 32
@@ -124,10 +90,26 @@ for y in range(0, h, 2):
         row.append(f"\x1b[38;2;{data[i1]};{data[i1+1]};{data[i1+2]};48;2;{data[i2]};{data[i2+1]};{data[i2+2]}m▀")
     print("".join(row) + "\x1b[0m")
 '
-    return 0
+  elif command -v convert >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    curl "${CURL_OPTS[@]}" "$raw_url" \
+      | convert - -resize 60x32\! -depth 8 rgb:- \
+      | python3 -c '
+import sys
+w, h = 60, 32
+data = sys.stdin.buffer.read(w * h * 3)
+if len(data) < w * h * 3:
+    sys.exit(0)
+for y in range(0, h, 2):
+    row = []
+    for x in range(w):
+        i1 = (y * w + x) * 3
+        i2 = ((y + 1) * w + x) * 3
+        row.append(f"\x1b[38;2;{data[i1]};{data[i1+1]};{data[i1+2]};48;2;{data[i2]};{data[i2+1]};{data[i2+2]}m▀")
+    print("".join(row) + "\x1b[0m")
+'
+  else
+    echo "Для превью в терминале установите chafa, python3-pillow, ffmpeg или ImageMagick."
   fi
-
-  echo "Для превью в терминале установите chafa или python3-pillow."
 }
 
 apply_wallpaper() {
@@ -143,6 +125,40 @@ apply_wallpaper() {
   else
     echo "Не удалось определить окружение рабочего стола." >&2
     return 1
+  fi
+}
+
+install_wallpaper() {
+  local file_name="$1"
+  local raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${file_name}"
+  local target_file="${TARGET_DIR}/${file_name}"
+
+  mkdir -p "$TARGET_DIR"
+  echo "Получаю обои..."
+  if ! curl "${CURL_OPTS[@]}" "$raw_url" -o "$target_file"; then
+    rm -f "$target_file"
+    echo "Ошибка загрузки." >&2
+    return 1
+  fi
+
+  if command -v file >/dev/null 2>&1; then
+    local mime_type
+    mime_type="$(file -b --mime-type "$target_file")"
+    if [[ "$mime_type" != image/* ]]; then
+      rm -f "$target_file"
+      echo "Файл не является изображением (${mime_type})." >&2
+      return 1
+    fi
+  fi
+
+  touch -t "$STAMP" "$target_file"
+  apply_wallpaper "$target_file"
+  touch -t "$STAMP" "$target_file"
+  echo "Обои сохранены: ${target_file}"
+
+  read -r -p "Удалить wallpaper.sh? (обои останутся) [y/N]: " del_script
+  if [[ "$del_script" =~ ^[yYдД]$ ]]; then
+    rm -f -- "$SCRIPT_PATH"
   fi
 }
 
@@ -172,27 +188,30 @@ while true; do
   fi
 
   selected_file="${WALLPAPERS[$((choice - 1))]}"
-  if ! get_wallpaper "$selected_file"; then
-    continue
-  fi
+  raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${selected_file}"
 
-  echo ""
-  render_terminal_preview "${CACHE_DIR}/${selected_file}"
-  echo ""
-
-  read -r -p "Установить «${selected_file}»? [y — да / n — другие / q — выход]: " confirm
-  case "$confirm" in
-    y|Y|д|Д)
-      target_file="${TARGET_DIR}/${selected_file}"
-      cp -f "${CACHE_DIR}/${selected_file}" "$target_file"
-      touch -t "$STAMP" "$target_file"
-      apply_wallpaper "$target_file"
-      touch -t "$STAMP" "$target_file"
-      echo "Обои сохранены: ${target_file}"
-      read -r -p "Удалить wallpaper.sh? (обои останутся) [y/N]: " del_script
-      if [[ "$del_script" =~ ^[yYдД]$ ]]; then
-        rm -f -- "$SCRIPT_PATH"
-      fi
+  read -r -p "Предпоказ нужен или сразу ставим «${selected_file}»? [p — предпоказ / s — сразу / n — назад / q — выход]: " action
+  case "$action" in
+    p|P|п|П)
+      echo ""
+      preview_from_stream "$raw_url" || true
+      echo ""
+      read -r -p "Установить «${selected_file}»? [y — да / n — назад / q — выход]: " confirm
+      case "$confirm" in
+        y|Y|д|Д)
+          install_wallpaper "$selected_file"
+          exit 0
+          ;;
+        q|Q)
+          exit 0
+          ;;
+        *)
+          continue
+          ;;
+      esac
+      ;;
+    s|S|с|С)
+      install_wallpaper "$selected_file"
       exit 0
       ;;
     q|Q)
