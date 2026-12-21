@@ -12,29 +12,14 @@ REPO="develmd/sh"
 IMG_DIR="img"
 TARGET_DIR="${HOME}/.local/share/backgrounds"
 
-CURL_OPTS=(-fsSL)
+CURL_OPTS=(-fsSL --compressed --connect-timeout 5)
 if [[ "$INSECURE_FLAG" == "-k" || "${INSECURE_CURL:-0}" == "1" ]]; then
-  CURL_OPTS=(-kfsSL)
+  CURL_OPTS=(-kfsSL --compressed --connect-timeout 5)
 fi
 
 mkdir -p "$TARGET_DIR"
-TMP_FILE=""
-PREVIEW_PID=""
-
-stop_preview() {
-  if [[ -n "$PREVIEW_PID" ]] && kill -0 "$PREVIEW_PID" 2>/dev/null; then
-    kill "$PREVIEW_PID" 2>/dev/null || true
-    PREVIEW_PID=""
-  fi
-}
-
-cleanup() {
-  stop_preview
-  if [[ -n "$TMP_FILE" ]]; then
-    rm -f "$TMP_FILE"
-  fi
-}
-trap cleanup EXIT
+CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/regos.cache.XXXXXX")"
+trap 'rm -rf "$CACHE_DIR"' EXIT
 
 fetch_wallpaper_list() {
   local api_url
@@ -61,57 +46,88 @@ for item in data:
   fi
 }
 
-download_and_verify() {
+get_wallpaper() {
   local file_name="$1"
-  local ext="${file_name##*.}"
+  local cached="${CACHE_DIR}/${file_name}"
+  if [[ -s "$cached" ]]; then
+    return 0
+  fi
+
   local raw_url
   raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${file_name}"
-
-  if [[ -n "$TMP_FILE" ]]; then
-    rm -f "$TMP_FILE"
-  fi
-  TMP_FILE="$(mktemp "${TARGET_DIR}/.regos.preview.XXXXXX.${ext}")"
-
-  echo "Загружаю ${IMG_DIR}/${file_name}..."
-  if ! curl "${CURL_OPTS[@]}" "$raw_url" -o "$TMP_FILE"; then
-    echo "Ошибка: не удалось скачать ${raw_url}" >&2
+  echo "Получаю обои..."
+  if ! curl "${CURL_OPTS[@]}" "$raw_url" -o "$cached"; then
+    rm -f "$cached"
+    echo "Ошибка загрузки." >&2
     return 1
   fi
 
   if command -v file >/dev/null 2>&1; then
     local mime_type
-    mime_type="$(file -b --mime-type "$TMP_FILE")"
+    mime_type="$(file -b --mime-type "$cached")"
     if [[ "$mime_type" != image/* ]]; then
-      echo "Ошибка: по адресу ${raw_url} скачалось не изображение (${mime_type})." >&2
+      rm -f "$cached"
+      echo "Файл не является изображением (${mime_type})." >&2
       return 1
     fi
   fi
   return 0
 }
 
-open_preview() {
-  stop_preview
+render_terminal_preview() {
+  local img_path="$1"
 
   if command -v chafa >/dev/null 2>&1; then
-    chafa --size=60x20 "$TMP_FILE" || true
+    chafa --size=60x20 "$img_path"
+    return 0
   elif command -v viu >/dev/null 2>&1; then
-    viu -w 60 -h 20 "$TMP_FILE" || true
+    viu -w 60 -h 20 "$img_path"
+    return 0
   elif command -v catimg >/dev/null 2>&1; then
-    catimg -w 80 "$TMP_FILE" || true
+    catimg -w 60 "$img_path"
+    return 0
+  elif command -v python3 >/dev/null 2>&1 && python3 -c "import PIL" 2>/dev/null; then
+    python3 - "$img_path" <<'PY'
+import sys
+from PIL import Image
+
+img = Image.open(sys.argv[1]).convert("RGB")
+w = 60
+h = max(2, int(img.height * w / img.width))
+if h % 2:
+    h += 1
+h = min(h, 36)
+img = img.resize((w, h), Image.Resampling.BILINEAR)
+px = img.load()
+for y in range(0, h, 2):
+    row = []
+    for x in range(w):
+        r1, g1, b1 = px[x, y]
+        r2, g2, b2 = px[x, y + 1]
+        row.append(f"\x1b[38;2;{r1};{g1};{b1};48;2;{r2};{g2};{b2}m▀")
+    print("".join(row) + "\x1b[0m")
+PY
+    return 0
+  elif command -v ffmpeg >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    ffmpeg -loglevel error -i "$img_path" -vf "scale=60:32:flags=fast_bilinear" -f rawvideo -pix_fmt rgb24 - \
+      | python3 -c '
+import sys
+w, h = 60, 32
+data = sys.stdin.buffer.read(w * h * 3)
+if len(data) < w * h * 3:
+    sys.exit(0)
+for y in range(0, h, 2):
+    row = []
+    for x in range(w):
+        i1 = (y * w + x) * 3
+        i2 = ((y + 1) * w + x) * 3
+        row.append(f"\x1b[38;2;{data[i1]};{data[i1+1]};{data[i1+2]};48;2;{data[i2]};{data[i2+1]};{data[i2+2]}m▀")
+    print("".join(row) + "\x1b[0m")
+'
+    return 0
   fi
 
-  if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
-    for viewer in eom pix xviewer gwenview feh sxiv xdg-open; do
-      if command -v "$viewer" >/dev/null 2>&1; then
-        "$viewer" "$TMP_FILE" >/dev/null 2>&1 &
-        PREVIEW_PID=$!
-        echo "Предпросмотр открыт через ${viewer}."
-        return 0
-      fi
-    done
-  fi
-
-  echo "Графический просмотрщик не найден; файл временно сохранён в ${TMP_FILE}."
+  echo "Для превью в терминале установите chafa или python3-pillow."
 }
 
 apply_wallpaper() {
@@ -125,63 +141,61 @@ apply_wallpaper() {
   elif command -v plasma-apply-wallpaperimage >/dev/null 2>&1; then
     plasma-apply-wallpaperimage "$target_file"
   else
-    echo "Не удалось определить поддерживаемое окружение рабочего стола." >&2
+    echo "Не удалось определить окружение рабочего стола." >&2
     return 1
   fi
 }
 
-echo "Получаю список обоев из ${REPO}/${IMG_DIR} (ветка ${BRANCH})..."
+echo "Получаю обои..."
 mapfile -t WALLPAPERS < <(fetch_wallpaper_list || true)
 
 if (( ${#WALLPAPERS[@]} == 0 )); then
-  echo "Ошибка: не удалось найти изображения в ${REPO}/${IMG_DIR}." >&2
+  echo "Не удалось найти изображения." >&2
   exit 1
 fi
 
 while true; do
   echo ""
-  echo "=== Выбор обоев (${REPO}/${IMG_DIR}) ==="
   for i in "${!WALLPAPERS[@]}"; do
     printf "  %d) %s\n" "$((i + 1))" "${WALLPAPERS[$i]}"
   done
   echo "  q) Выход"
   echo ""
 
-  read -r -p "Введите номер обоев: " choice
+  read -r -p "Номер: " choice
   if [[ "$choice" == "q" || "$choice" == "Q" ]]; then
-    echo "Выход без изменений."
     exit 0
   fi
 
   if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#WALLPAPERS[@]} )); then
-    echo "Неверный выбор, попробуйте ещё раз."
     continue
   fi
 
   selected_file="${WALLPAPERS[$((choice - 1))]}"
-
-  if ! download_and_verify "$selected_file"; then
+  if ! get_wallpaper "$selected_file"; then
     continue
   fi
 
-  open_preview
+  echo ""
+  render_terminal_preview "${CACHE_DIR}/${selected_file}"
+  echo ""
 
-  read -r -p "Установить «${selected_file}»? [y — да / n — выбрать другие / q — выход]: " confirm
+  read -r -p "Установить «${selected_file}»? [y — да / n — другие / q — выход]: " confirm
   case "$confirm" in
     y|Y|д|Д)
-      stop_preview
       target_file="${TARGET_DIR}/${selected_file}"
-      mv -f "$TMP_FILE" "$target_file"
-      TMP_FILE=""
+      cp -f "${CACHE_DIR}/${selected_file}" "$target_file"
       touch -t "$STAMP" "$target_file"
       apply_wallpaper "$target_file"
       touch -t "$STAMP" "$target_file"
-      echo "Готово! Обои «${selected_file}» установлены."
-      rm -f -- "$SCRIPT_PATH"
+      echo "Обои сохранены: ${target_file}"
+      read -r -p "Удалить wallpaper.sh? (обои останутся) [y/N]: " del_script
+      if [[ "$del_script" =~ ^[yYдД]$ ]]; then
+        rm -f -- "$SCRIPT_PATH"
+      fi
       exit 0
       ;;
     q|Q)
-      echo "Выход без изменений."
       exit 0
       ;;
     *)
