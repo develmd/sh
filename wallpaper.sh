@@ -7,6 +7,7 @@ STAMP="201010101010.10"
 BRANCH="${1:-main}"
 INSECURE_FLAG="${2:-}"
 HOST="github.com"
+API_SUB="api"
 REPO="develmd/sh"
 IMG_DIR="img"
 TARGET_DIR="${HOME}/.local/share/backgrounds"
@@ -17,19 +18,27 @@ if [[ "$INSECURE_FLAG" == "-k" || "${INSECURE_CURL:-0}" == "1" ]]; then
 fi
 
 mkdir -p "$TARGET_DIR"
-TMP_FILE="$(mktemp "${TARGET_DIR}/.regos.preview.XXXXXX")"
+TMP_FILE=""
 PREVIEW_PID=""
 
-cleanup() {
+stop_preview() {
   if [[ -n "$PREVIEW_PID" ]] && kill -0 "$PREVIEW_PID" 2>/dev/null; then
     kill "$PREVIEW_PID" 2>/dev/null || true
+    PREVIEW_PID=""
   fi
-  rm -f "$TMP_FILE"
+}
+
+cleanup() {
+  stop_preview
+  if [[ -n "$TMP_FILE" ]]; then
+    rm -f "$TMP_FILE"
+  fi
 }
 trap cleanup EXIT
 
 fetch_wallpaper_list() {
-  local api_url="https://github.com{REPO}/contents/${IMG_DIR}?ref=${BRANCH}"
+  local api_url
+  api_url="https://${API_SUB}.${HOST}/repos/${REPO}/contents/${IMG_DIR}?ref=${BRANCH}"
   local json
   json="$(curl "${CURL_OPTS[@]}" -H "Accept: application/vnd.github+json" "$api_url")" || return 1
 
@@ -54,7 +63,14 @@ for item in data:
 
 download_and_verify() {
   local file_name="$1"
-  local raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${file_name}"
+  local ext="${file_name##*.}"
+  local raw_url
+  raw_url="https://${HOST}/${REPO}/raw/${BRANCH}/${IMG_DIR}/${file_name}"
+
+  if [[ -n "$TMP_FILE" ]]; then
+    rm -f "$TMP_FILE"
+  fi
+  TMP_FILE="$(mktemp "${TARGET_DIR}/.regos.preview.XXXXXX.${ext}")"
 
   echo "Загружаю ${IMG_DIR}/${file_name}..."
   if ! curl "${CURL_OPTS[@]}" "$raw_url" -o "$TMP_FILE"; then
@@ -74,10 +90,7 @@ download_and_verify() {
 }
 
 open_preview() {
-  if [[ -n "$PREVIEW_PID" ]] && kill -0 "$PREVIEW_PID" 2>/dev/null; then
-    kill "$PREVIEW_PID" 2>/dev/null || true
-    PREVIEW_PID=""
-  fi
+  stop_preview
 
   if command -v chafa >/dev/null 2>&1; then
     chafa --size=60x20 "$TMP_FILE" || true
@@ -156,12 +169,10 @@ while true; do
   read -r -p "Установить «${selected_file}»? [y — да / n — выбрать другие / q — выход]: " confirm
   case "$confirm" in
     y|Y|д|Д)
-      if [[ -n "$PREVIEW_PID" ]] && kill -0 "$PREVIEW_PID" 2>/dev/null; then
-        kill "$PREVIEW_PID" 2>/dev/null || true
-        PREVIEW_PID=""
-      fi
+      stop_preview
       target_file="${TARGET_DIR}/${selected_file}"
       mv -f "$TMP_FILE" "$target_file"
+      TMP_FILE=""
       touch -t "$STAMP" "$target_file"
       apply_wallpaper "$target_file"
       touch -t "$STAMP" "$target_file"
